@@ -1,34 +1,59 @@
-/******************************************************************************
- * Device Level 8-bit LSD Radix Sort using reduce then scan
- * 
- * SPDX-License-Identifier: MIT
- * Copyright Thomas Smith 2/13/2023
- * https://github.com/b0nes164/GPUSorting
- *  
- *  Permission is hereby granted, free of charge, to any person obtaining a copy
- *  of this software and associated documentation files (the "Software"), to deal
- *  in the Software without restriction, including without limitation the rights
- *  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- *  copies of the Software, and to permit persons to whom the Software is
- *  furnished to do so, subject to the following conditions:
- *
- *  The above copyright notice and this permission notice shall be included in all
- *  copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- *  SOFTWARE.
- ******************************************************************************/
 #import sorting
 
+@group(0) @binding(0) var<storage, read_write> reduced: array<u32>;
+@group(0) @binding(1) var<storage> config: sorting::Config;
+
+var<workgroup> sums: array<u32, sorting::WG>;
+var<workgroup> lds: array<array<u32, sorting::WG>, sorting::ELEMENTS_PER_THREAD>;
+
 @compute
-@workgroup_size(sorting::SCAN_DIM, 1, 1)
-fn main(    
-    @builtin(local_invocation_id) gtid: vec3u,
-    @builtin(workgroup_id) gid: vec3u) {
-    sorting::Scan(gtid, gid);
+@workgroup_size(sorting::WG, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>,
+) {
+    // We only dispatch a single wg, so I think this is always 0
+    let base_index = sorting::BLOCK_SIZE * group_id.x;
+    let num_values_to_scan = config.num_scan_values;
+    for (var i = 0u; i < sorting::ELEMENTS_PER_THREAD; i++) {
+        let data_index = i * sorting::WG + local_id.x;
+        let col = (i * sorting::WG + local_id.x) / sorting::ELEMENTS_PER_THREAD;
+        let row = (i * sorting::WG + local_id.x) % sorting::ELEMENTS_PER_THREAD;
+        lds[row][col] = reduced[data_index];
+    }
+    workgroupBarrier();
+    var sum = 0u;
+    for (var i = 0u; i < sorting::ELEMENTS_PER_THREAD; i++) {
+        let tmp = lds[i][local_id.x];
+        lds[i][local_id.x] = sum;
+        sum += tmp;
+    }
+    // workgroup prefix sum
+    sums[local_id.x] = sum;
+    for (var i = 0u; i < 8u; i++) {
+        workgroupBarrier();
+        if local_id.x >= (1u << i) {
+            sum += sums[local_id.x - (1u << i)];
+        }
+        workgroupBarrier();
+        sums[local_id.x] = sum;
+    }
+    workgroupBarrier();
+    sum = 0u;
+    if local_id.x > 0u {
+        sum = sums[local_id.x - 1u];
+    }
+    for (var i = 0u; i < sorting::ELEMENTS_PER_THREAD; i++) {
+        lds[i][local_id.x] += sum;
+    }
+    // lds now contains exclusive prefix sum
+    workgroupBarrier();
+    for (var i = 0u; i < sorting::ELEMENTS_PER_THREAD; i++) {
+        let data_index = i * sorting::WG + local_id.x;
+        let col = (i * sorting::WG + local_id.x) / sorting::ELEMENTS_PER_THREAD;
+        let row = (i * sorting::WG + local_id.x) % sorting::ELEMENTS_PER_THREAD;
+        if data_index < num_values_to_scan {
+            reduced[data_index] = lds[row][col];
+        }
+    }
 }
