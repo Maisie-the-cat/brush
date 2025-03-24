@@ -22,7 +22,6 @@ bytemuck.workspace = true
 glam.workspace = true
 
 tracing.workspace = true
-serde.workspace = true
 rand.workspace = true
 ball-tree.workspace = true
 
